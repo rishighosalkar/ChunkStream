@@ -1,0 +1,172 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Transform: AWS::Serverless-2016-10-31
+Description: ChunkStream - Video Upload Microservice Infrastructure
+
+Parameters:
+  Environment:
+    Type: String
+    Default: dev
+    AllowedValues: [dev, staging, prod]
+  BucketName:
+    Type: String
+    Default: video-uploads-bucket
+
+Resources:
+
+  # ---- DynamoDB Table ----
+  VideoMetadataTable:
+    Type: AWS::DynamoDB::Table
+    Properties:
+      TableName: !Sub "VideoMetadata-${Environment}"
+      BillingMode: PAY_PER_REQUEST
+      AttributeDefinitions:
+        - AttributeName: VideoId
+          AttributeType: S
+      KeySchema:
+        - AttributeName: VideoId
+          KeyType: HASH
+      PointInTimeRecoverySpecification:
+        PointInTimeRecoveryEnabled: true
+      SSESpecification:
+        SSEEnabled: true
+      Tags:
+        - Key: Environment
+          Value: !Ref Environment
+
+  # ---- S3 Bucket ----
+  VideoUploadBucket:
+    Type: AWS::S3::Bucket
+    DependsOn: S3NotificationPermission
+    Properties:
+      BucketName: !Sub "${BucketName}-${Environment}"
+      VersioningConfiguration:
+        Status: Enabled
+      BucketEncryption:
+        ServerSideEncryptionConfiguration:
+          - ServerSideEncryptionByDefault:
+              SSEAlgorithm: AES256
+      PublicAccessBlockConfiguration:
+        BlockPublicAcls: true
+        BlockPublicPolicy: true
+        IgnorePublicAcls: true
+        RestrictPublicBuckets: true
+      LifecycleConfiguration:
+        Rules:
+          - Id: AbortIncompleteMultipartUploads
+            Status: Enabled
+            AbortIncompleteMultipartUpload:
+              DaysAfterInitiation: 7
+          - Id: TransitionToIA
+            Status: Enabled
+            Prefix: videos/
+            Transitions:
+              - StorageClass: STANDARD_IA
+                TransitionInDays: 30
+              - StorageClass: GLACIER
+                TransitionInDays: 90
+      CorsConfiguration:
+        CorsRules:
+          - AllowedHeaders: ['*']
+            AllowedMethods: [GET, PUT]
+            AllowedOrigins: ['*']
+            MaxAge: 3600
+      NotificationConfiguration:
+        LambdaConfigurations:
+          - Event: s3:ObjectCreated:CompleteMultipartUpload
+            Filter:
+              S3Key:
+                Rules:
+                  - Name: prefix
+                    Value: videos/
+            Function: !GetAtt S3NotificationFunction.Arn
+          - Event: s3:ObjectCreated:Put
+            Filter:
+              S3Key:
+                Rules:
+                  - Name: prefix
+                    Value: videos/
+            Function: !GetAtt S3NotificationFunction.Arn
+      Tags:
+        - Key: Environment
+          Value: !Ref Environment
+
+  # ---- Lambda Function (S3 Notification Handler) ----
+  S3NotificationFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      FunctionName: !Sub "video-s3-notification-handler-${Environment}"
+      Runtime: dotnet8
+      Handler: ChunkStream.Lambda::ChunkStream.Lambda.S3NotificationHandler::FunctionHandler
+      MemorySize: 256
+      Timeout: 30
+      Environment:
+        Variables:
+          DYNAMODB_TABLE_NAME: !Ref VideoMetadataTable
+      Policies:
+        - DynamoDBCrudPolicy:
+            TableName: !Ref VideoMetadataTable
+        - S3ReadPolicy:
+            BucketName: !Sub "${BucketName}-${Environment}"
+      Tags:
+        Environment: !Ref Environment
+
+  S3NotificationPermission:
+    Type: AWS::Lambda::Permission
+    Properties:
+      FunctionName: !GetAtt S3NotificationFunction.Arn
+      Action: lambda:InvokeFunction
+      Principal: s3.amazonaws.com
+      SourceArn: !Sub "arn:aws:s3:::${BucketName}-${Environment}"
+
+  # ---- IAM Role for the API (ECS/EC2/App Runner) ----
+  VideoApiRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: !Sub "video-api-role-${Environment}"
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service:
+                - ecs-tasks.amazonaws.com
+                - ec2.amazonaws.com
+            Action: sts:AssumeRole
+      Policies:
+        - PolicyName: S3MultipartUploadPolicy
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Effect: Allow
+                Action:
+                  - s3:PutObject
+                  - s3:GetObject
+                  - s3:AbortMultipartUpload
+                  - s3:ListMultipartUploadParts
+                  - s3:ListBucketMultipartUploads
+                  - s3:CreateMultipartUpload
+                  - s3:CompleteMultipartUpload
+                Resource:
+                  - !Sub "arn:aws:s3:::${BucketName}-${Environment}"
+                  - !Sub "arn:aws:s3:::${BucketName}-${Environment}/*"
+        - PolicyName: DynamoDBPolicy
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Effect: Allow
+                Action:
+                  - dynamodb:PutItem
+                  - dynamodb:GetItem
+                  - dynamodb:UpdateItem
+                  - dynamodb:Query
+                Resource: !GetAtt VideoMetadataTable.Arn
+
+Outputs:
+  BucketName:
+    Value: !Ref VideoUploadBucket
+  TableName:
+    Value: !Ref VideoMetadataTable
+  LambdaFunctionArn:
+    Value: !GetAtt S3NotificationFunction.Arn
+  ApiRoleArn:
+    Value: !GetAtt VideoApiRole.Arn

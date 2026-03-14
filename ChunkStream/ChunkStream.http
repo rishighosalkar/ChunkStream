@@ -1,0 +1,6 @@
+@ChunkStream_HostAddress = http://localhost:5212
+
+GET {{ChunkStream_HostAddress}}/weatherforecast/
+Accept: application/json
+
+###
